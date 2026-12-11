@@ -1,0 +1,343 @@
+local wezterm = require 'wezterm'
+local act = wezterm.action
+
+local M = {}
+
+local DEFAULTS = {
+  -- Key that opens the menu.
+  key = 'Space',
+  mods = 'ALT',
+
+  -- Path to the ssh client used to open hosts. nil = auto-detect.
+  --   Windows: first existing of C:/Program Files/OpenSSH/ssh.exe,
+  --            C:/Windows/System32/OpenSSH/ssh.exe, else 'ssh.exe'
+  --   others:  'ssh' (looked up on PATH)
+  ssh_exe = nil,
+
+  -- Extra arguments placed between the ssh executable and the host name,
+  -- e.g. { '-A' } or { '-o', 'ServerAliveInterval=30' }.
+  ssh_args = {},
+
+  -- Keys pressed inside the menu. Use a single character; case matters.
+  -- Set an entry to false to remove it from the menu.
+  keys = {
+    hosts_window = 'v', -- pick an SSH host, open in a new window
+    hosts_tab = 'V', -- pick an SSH host, open in a new tab
+    duplicate_window = 'd', -- duplicate the current session in a new window
+    duplicate_tab = 'D', -- duplicate the current session in a new tab
+    palette = 'p', -- command palette
+    launcher = 'l', -- launcher (uses your launch_menu)
+  },
+
+  -- Overlay title and description.
+  title = 'Alt+Space',
+  description = 'v/d = new window, V/D = new tab. Press a letter or Enter. Esc = cancel',
+
+  -- Optional function(name, host) -> boolean to hide entries from the host
+  -- list. name is the Host alias, host is the table from
+  -- wezterm.enumerate_ssh_hosts() (hostname, user, ...).
+  host_filter = nil,
+
+  -- Name tabs "ssh <host>" for sessions opened from the host list.
+  set_tab_title = true,
+}
+
+local function merge(defaults, opts)
+  local out = {}
+  for k, v in pairs(defaults) do
+    out[k] = v
+  end
+  for k, v in pairs(opts or {}) do
+    if k == 'keys' and type(v) == 'table' then
+      local keys = {}
+      for kk, vv in pairs(defaults.keys) do
+        keys[kk] = vv
+      end
+      for kk, vv in pairs(v) do
+        keys[kk] = vv
+      end
+      out.keys = keys
+    else
+      out[k] = v
+    end
+  end
+  return out
+end
+
+local function first_existing(paths)
+  for _, p in ipairs(paths) do
+    local f = io.open(p, 'rb')
+    if f then
+      f:close()
+      return p
+    end
+  end
+  return nil
+end
+
+local function default_ssh_exe()
+  if wezterm.target_triple:find('windows', 1, true) then
+    return first_existing {
+      'C:/Program Files/OpenSSH/ssh.exe',
+      'C:/Windows/System32/OpenSSH/ssh.exe',
+    } or 'ssh.exe'
+  end
+  return 'ssh'
+end
+
+local function basename(path)
+  return (tostring(path or ''):gsub('^.*[/\\]', '')):lower()
+end
+
+local function is_ssh_name(path)
+  local b = basename(path)
+  return b == 'ssh.exe' or b == 'ssh'
+end
+
+local function is_ssh_info(info)
+  return info ~= nil
+    and (
+      is_ssh_name(info.executable)
+      or is_ssh_name(info.name)
+      or (info.argv ~= nil and is_ssh_name(info.argv[1]))
+    )
+end
+
+local function is_wildcard(name)
+  return name:find('[%*%?!]') ~= nil
+end
+
+-- Look for an ssh process in a process tree (children included).
+local function find_ssh(info)
+  if not info then
+    return nil
+  end
+  if is_ssh_info(info) then
+    return info
+  end
+  for _, child in pairs(info.children or {}) do
+    local found = find_ssh(child)
+    if found then
+      return found
+    end
+  end
+  return nil
+end
+
+-- With ProxyJump/-J the foreground process can be the "ssh -W host:port jump"
+-- helper, not the real session. Climb to the outermost ssh ancestor.
+local function outermost_ssh(ssh)
+  local cur = ssh
+  for _ = 1, 6 do
+    if not (cur and cur.ppid) then
+      break
+    end
+    local ok, parent = pcall(wezterm.procinfo.get_info_for_pid, cur.ppid)
+    if ok and is_ssh_info(parent) then
+      cur = parent
+    else
+      break
+    end
+  end
+  return cur
+end
+
+-- wezterm.GLOBAL only accepts string keys, so pane ids are stored as strings
+-- and argv is JSON-encoded (it is a list, so its keys are numbers).
+local function pane_store()
+  if not wezterm.GLOBAL.ssh_menu_panes then
+    wezterm.GLOBAL.ssh_menu_panes = {}
+  end
+  return wezterm.GLOBAL.ssh_menu_panes
+end
+
+local function remember_ssh(pane_id, argv)
+  pane_store()[tostring(pane_id)] = wezterm.json_encode(argv)
+end
+
+local function recalled_ssh(pane_id)
+  local encoded = pane_store()[tostring(pane_id)]
+  if not encoded or encoded == '' then
+    return nil
+  end
+  local ok, argv = pcall(wezterm.json_parse, encoded)
+  if ok and type(argv) == 'table' and argv[1] then
+    return argv
+  end
+  return nil
+end
+
+--- Add the menu to a WezTerm config.
+---@param config table the config table (e.g. from wezterm.config_builder())
+---@param opts? table see the README for options
+function M.apply_to_config(config, opts)
+  local o = merge(DEFAULTS, opts)
+  local ssh_exe = o.ssh_exe or default_ssh_exe()
+
+  -- Open argv in a new window or tab and remember it so duplicate works
+  -- later, even from a window that was itself opened by this menu.
+  local function spawn_ssh(window, argv, new_window)
+    local tab, new_pane
+    if new_window then
+      tab, new_pane = wezterm.mux.spawn_window { args = argv }
+    else
+      tab, new_pane = window:mux_window():spawn_tab { args = argv }
+    end
+    if new_pane then
+      remember_ssh(new_pane:pane_id(), argv)
+    end
+    if o.set_tab_title and tab and argv[2] then
+      local host = argv[#argv]
+      pcall(function()
+        tab:set_title('ssh ' .. host)
+      end)
+    end
+  end
+
+  local function spawn_shell(window, pane, new_window)
+    if new_window then
+      wezterm.mux.spawn_window {}
+    else
+      window:perform_action(act.SpawnTab 'CurrentPaneDomain', pane)
+    end
+  end
+
+  local function ssh_host_choices()
+    local hosts = wezterm.enumerate_ssh_hosts()
+    local names = {}
+    for name, h in pairs(hosts) do
+      if not is_wildcard(name) and not (o.host_filter and not o.host_filter(name, h)) then
+        table.insert(names, name)
+      end
+    end
+    table.sort(names, function(a, b)
+      return a:lower() < b:lower()
+    end)
+
+    local choices = {}
+    for _, name in ipairs(names) do
+      local h = hosts[name] or {}
+      local label = name
+      local target = h.hostname
+      local user = h.user
+      if target and target:lower() ~= name:lower() then
+        label = name .. '   ->  ' .. (user and (user .. '@') or '') .. target
+      elseif user then
+        label = name .. '   (' .. user .. ')'
+      end
+      table.insert(choices, { id = name, label = label })
+    end
+    return choices
+  end
+
+  local function show_ssh_hosts(window, pane, new_window)
+    local dest = new_window and 'new window' or 'new tab'
+    local hint = new_window and o.keys.hosts_window or o.keys.hosts_tab
+    window:perform_action(
+      act.InputSelector {
+        title = 'SSH hosts' .. (hint and (' (' .. o.title .. ' ' .. hint .. ')') or ''),
+        choices = ssh_host_choices(),
+        fuzzy = true,
+        fuzzy_description = 'Type to filter, Enter = open in ' .. dest .. ', Esc = cancel: ',
+        action = wezterm.action_callback(function(win, _, id, label)
+          local host = id or label
+          if host then
+            local argv = { ssh_exe }
+            for _, a in ipairs(o.ssh_args or {}) do
+              table.insert(argv, a)
+            end
+            table.insert(argv, host)
+            spawn_ssh(win, argv, new_window)
+          end
+        end),
+      },
+      pane
+    )
+  end
+
+  local function duplicate_session(window, pane, new_window)
+    local argv = recalled_ssh(pane:pane_id())
+
+    if not argv then
+      local ok, info = pcall(function()
+        return pane:get_foreground_process_info()
+      end)
+      local found = ok and find_ssh(info) or nil
+      local ssh = found and outermost_ssh(found) or nil
+      if ssh then
+        argv = {}
+        for _, a in ipairs(ssh.argv or {}) do
+          table.insert(argv, a)
+        end
+        if #argv == 0 and ssh.executable and ssh.executable ~= '' then
+          argv = { ssh.executable }
+        end
+        if #argv < 2 then
+          argv = nil -- bare "ssh" with no host: nothing to duplicate
+        end
+      end
+    end
+
+    if argv then
+      spawn_ssh(window, argv, new_window)
+    else
+      spawn_shell(window, pane, new_window)
+    end
+  end
+
+  -- Menu entries in display order. id = option name in o.keys.
+  local entries = {
+    { id = 'hosts_window', text = 'Saved sessions (SSH hosts), new window',
+      run = function(w, p) show_ssh_hosts(w, p, true) end },
+    { id = 'hosts_tab', text = 'Saved sessions (SSH hosts), new tab',
+      run = function(w, p) show_ssh_hosts(w, p, false) end },
+    { id = 'duplicate_window', text = 'Duplicate session, new window',
+      run = function(w, p) duplicate_session(w, p, true) end },
+    { id = 'duplicate_tab', text = 'Duplicate session, new tab',
+      run = function(w, p) duplicate_session(w, p, false) end },
+    { id = 'palette', text = 'Command palette',
+      run = function(w, p) w:perform_action(act.ActivateCommandPalette, p) end },
+    { id = 'launcher', text = 'Launcher',
+      run = function(w, p) w:perform_action(act.ShowLauncherArgs { flags = 'LAUNCH_MENU_ITEMS' }, p) end },
+  }
+
+  local choices, alphabet, by_key = {}, '', {}
+  for _, e in ipairs(entries) do
+    local k = o.keys[e.id]
+    if type(k) == 'string' and #k == 1 and not by_key[k] then
+      by_key[k] = e
+      alphabet = alphabet .. k
+      table.insert(choices, { id = k, label = k .. '  ' .. e.text })
+    end
+  end
+
+  local function show_menu(window, pane)
+    window:perform_action(
+      act.InputSelector {
+        title = o.title,
+        description = o.description,
+        fuzzy = false,
+        -- Case is significant: InputSelector preserves alphabet case, and
+        -- WezTerm reports Shift+V as Char('V') with modifiers NONE.
+        alphabet = alphabet,
+        choices = choices,
+        action = wezterm.action_callback(function(win, p, id, _)
+          local e = id and by_key[id]
+          if e then
+            e.run(win, p)
+          end
+        end),
+      },
+      pane
+    )
+  end
+
+  config.keys = config.keys or {}
+  table.insert(config.keys, {
+    key = o.key,
+    mods = o.mods,
+    action = wezterm.action_callback(show_menu),
+  })
+end
+
+return M
