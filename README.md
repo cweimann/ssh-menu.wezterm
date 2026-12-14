@@ -3,7 +3,7 @@
 A PuTTY-style pop-up menu for [WezTerm](https://wezterm.org). Press **Alt+Space**, then one key:
 
 - pick a host from your `~/.ssh/config` (fuzzy search) and open it in a new window or tab
-- type any ssh destination (`w`), such as `user@host`, and open it in a new tab
+- type any ssh destination (`w`), such as `user@host`, and open it in a new tab; `W` also saves it as a `Host` block in your ssh config
 - **duplicate** the current session, including a running `ssh` session, in a new window or tab
 - jump to the command palette or the launcher
 
@@ -49,6 +49,7 @@ Press the leader (default **Alt+Space**), then:
 | `v` | Pick an SSH host, open in a **new window** |
 | `V` | Pick an SSH host, open in a **new tab** |
 | `w` | Type an ssh destination (`user@host`...), open in a **new tab** |
+| `W` | Same as `w`, then ask for an alias and **save a `Host` block** to `save_file` |
 | `d` | Duplicate the current session in a new window |
 | `D` | Duplicate the current session in a new tab |
 | `p` | Command palette |
@@ -71,6 +72,30 @@ On Windows, Alt+Space also opens the window's system menu, whose accelerators ar
 
 The tab is titled `ssh <destination>` when `set_tab_title` is on, and duplicate (`d`/`D`) re-runs the same command line. Agent forwarding is not added; set `ForwardAgent` in `~/.ssh/config` if you want it.
 
+### Connect and save (`W`)
+
+`W` behaves like `w` (same prompt, same parsing, new tab), then asks for an alias with a second prompt. The alias defaults to the host name; on WezTerm builds that support `initial_value` for `PromptInputLine` it is pre-filled, otherwise the default is shown in the prompt text and an empty answer means the default. Esc at the alias prompt connects without saving.
+
+The saved block is built from what you typed:
+
+```
+Host <alias>
+  HostName <host>
+  User <user>            # if you gave user@ (or -l)
+  Port <port>            # if you gave -p or an ssh://...:port URI
+  IdentityFile <file>    # from -i
+  ProxyJump <jump>       # from -J
+```
+
+Other ssh options are ignored. `IdentityFile` backslashes become `/` (quoted if the path has spaces).
+
+- The block goes into [`save_file`](#options) (default `~/.ssh/config`). It is inserted **before the first top-level `Host *` or `Match all` line**, because ssh uses the first value it finds for each setting, so a `Host *` above the new block would override its `User` and friends. Comment lines directly above that `Host *` stay with it. With no such line the block is appended.
+- Only the inserted lines change. Line endings follow the file (CRLF if it has any, otherwise LF) and a blank line separates blocks.
+- The write goes to a temp file next to `save_file`, which is then renamed into place (on Windows the old file is moved aside first because rename can't overwrite). The directory is never created: if it's missing you get an error toast.
+- If a `Host` line in `save_file` or a file it `Include`s (relative paths resolve against `~/.ssh`), or any host WezTerm already knows from your ssh config, already uses that alias, nothing is saved and a toast says so. The check is case-sensitive.
+- A toast (and a WezTerm log line) reports success or the reason nothing was saved.
+- The `v`/`V` host list is rebuilt from your ssh config each time it opens, so the new host appears there right away, provided `save_file` is your config or is `Include`d from it. If you point `save_file` at an included file, make sure that `Include` sits above any `Host *` in your main config, for the same first-value-wins reason.
+
 ### How duplicate works
 
 - If the pane was opened by this menu, the exact ssh command line is remembered and reused.
@@ -92,7 +117,8 @@ All optional. Pass them as the second argument to `apply_to_config`.
 | `title` | `'Alt+Space'` | Menu title |
 | `description` | `'v/d = new window, V/D = new tab. ...'` | Menu description line. Update it if you change `keys` |
 | `host_filter` | `nil` | `function(name, host) -> boolean`; return `false` to hide a host |
-| `set_tab_title` | `true` | Title tabs `ssh <host>` for sessions opened from the host list or the `w` prompt |
+| `set_tab_title` | `true` | Title tabs `ssh <host>` for sessions opened from the host list or the `w`/`W` prompt |
+| `save_file` | `~/.ssh/config` | File that `W` adds `Host` blocks to. `~` is expanded. Use forward slashes on Windows, e.g. `'C:/Users/me/.ssh/hosts.conf'` |
 
 `keys` defaults:
 
@@ -104,11 +130,12 @@ keys = {
   duplicate_tab = 'D',
   palette = 'p',
   w = 'w',
+  W = 'W',
   launcher = 'l',
 }
 ```
 
-`keys` is merged with the defaults, so you only need to list what you change. `keys = { w = false }` removes the destination prompt.
+`keys` is merged with the defaults, so you only need to list what you change. `keys = { w = false }` removes the destination prompt and `keys = { W = false }` removes connect-and-save.
 
 ## Notes
 

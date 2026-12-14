@@ -27,6 +27,7 @@ local DEFAULTS = {
     duplicate_tab = 'D', -- duplicate the current session in a new tab
     palette = 'p', -- command palette
     w = 'w', -- prompt for an arbitrary ssh destination, open in a new tab
+    W = 'W', -- same, then also save a Host block to save_file
     launcher = 'l', -- launcher (uses your launch_menu)
   },
 
@@ -41,6 +42,10 @@ local DEFAULTS = {
 
   -- Name tabs "ssh <host>" for sessions opened from the host list.
   set_tab_title = true,
+
+  -- File that the W entry adds Host blocks to. nil = ~/.ssh/config. The block
+  -- goes before the first top-level "Host *" or "Match all" line, else at the end.
+  save_file = nil,
 }
 
 local function merge(defaults, opts)
@@ -206,12 +211,16 @@ for c in ('BbcDEeFIiJLlmOoPpQRSWw'):gmatch('.') do
   OPTS_WITH_ARG[c] = true
 end
 
--- Find the destination in typed ssh arguments and return its display name and
--- index.
--- Options (and their arguments) are skipped. ssh://[user@]host[:port] is
--- reduced to [user@]host for the title. Returns nil if there is no destination.
-local function destination_of(args)
+-- Parse typed ssh arguments. Options (and their arguments) before the
+-- destination are skipped, except -p, -i, -J and -l which are recorded.
+-- ssh://[user@]host[:port] is understood. Returns nil if there is no
+-- destination, else a table:
+--   index    position of the destination in args
+--   display  [user@]host for titles (ssh:// URIs reduced, brackets kept)
+--   host, user, port, identity, jump   (strings or nil)
+local function parse_ssh(args)
   local i = 1
+  local info = {}
   while i <= #args do
     local a = args[i]
     if a == '--' then
@@ -220,36 +229,86 @@ local function destination_of(args)
     elseif a:sub(1, 1) == '-' and #a > 1 then
       -- Walk clustered flags, e.g. -4p or -p2222; a flag that takes an
       -- argument consumes the rest of the token or the next token.
-      local j = 2
-      while j <= #a do
+      for j = 2, #a do
         local c = a:sub(j, j)
         if OPTS_WITH_ARG[c] then
-          if j == #a then
+          local val = a:sub(j + 1)
+          if val == '' then
             i = i + 1
+            val = args[i]
+          end
+          if val then
+            if c == 'p' then
+              info.opt_port = val
+            elseif c == 'i' then
+              info.identity = val
+            elseif c == 'J' then
+              info.jump = val
+            elseif c == 'l' then
+              info.opt_user = val
+            end
           end
           break
         end
-        j = j + 1
       end
     else
       break
     end
     i = i + 1
   end
+
   local dest = args[i]
   if not dest then
     return nil
   end
-  local idx = i
+  info.index = i
+
+  local user, host, port
   local uri = dest:match('^[sS][sS][hH]://(.+)$')
   if uri then
     uri = uri:gsub('[/?#].*$', '')
-    local user, hostport = uri:match('^([^@]*)@(.*)$')
-    hostport = hostport or uri
-    local host = hostport:match('^(%b[])') or hostport:match('^([^:]+)') or hostport
-    dest = (user and user ~= '' and (user .. '@') or '') .. host
+    local u, hp = uri:match('^(.*)@(.*)$')
+    if u then
+      user, uri = u, hp
+    end
+    local v6, rest = uri:match('^%[(.-)%](.*)$')
+    if v6 then
+      host = v6
+      port = rest:match('^:(%d+)$')
+      info.display = (user and user ~= '' and (user .. '@') or '') .. '[' .. v6 .. ']'
+    else
+      host, port = uri:match('^([^:]*):?(%d*)$')
+      if not host then
+        host, port = uri, nil
+      end
+      if port == '' then
+        port = nil
+      end
+      info.display = (user and user ~= '' and (user .. '@') or '') .. host
+    end
+  else
+    local u, h = dest:match('^(.*)@(.+)$')
+    if u then
+      user, host = u, h
+    else
+      host = dest
+    end
+    info.display = dest
   end
-  return dest, idx
+
+  info.host = host
+  info.user = (user and user ~= '') and user or info.opt_user
+  info.port = port or info.opt_port
+  return info
+end
+
+-- Destination display name and its index in args (nil if there is none).
+local function destination_of(args)
+  local info = parse_ssh(args)
+  if not info then
+    return nil
+  end
+  return info.display, info.index
 end
 
 -- ssh takes its options before the destination; anything after the destination
@@ -301,6 +360,244 @@ local function reorder_args(args)
     table.insert(out, a)
   end
   return out
+end
+
+-- ---------------------------------------------------------------------
+-- Saving a destination to an ssh config file (Alt+Space W)
+-- ---------------------------------------------------------------------
+
+local function ssh_dir()
+  return (wezterm.home_dir:gsub('\\', '/')) .. '/.ssh'
+end
+
+local function expand_path(p)
+  if p == '~' or p:match('^~[/\\]') then
+    return (wezterm.home_dir:gsub('\\', '/')) .. p:sub(2)
+  end
+  return p
+end
+
+local function read_file(path)
+  local f = io.open(path, 'rb')
+  if not f then
+    return nil
+  end
+  local s = f:read('a')
+  f:close()
+  return s
+end
+
+-- Whitespace-separated words of an ssh_config argument; drops a trailing
+-- comment and surrounding double quotes.
+local function words(s)
+  s = s:gsub('%s+#.*$', '')
+  local t = {}
+  for w in s:gmatch('%S+') do
+    table.insert(t, (w:gsub('^"(.*)"$', '%1')))
+  end
+  return t
+end
+
+local function host_line_args(line)
+  return line:match('^%s*[Hh][Oo][Ss][Tt][%s=]+(.-)%s*$')
+end
+
+local function match_line_args(line)
+  return line:match('^%s*[Mm][Aa][Tt][Cc][Hh][%s=]+(.-)%s*$')
+end
+
+local function include_line_args(line)
+  return line:match('^%s*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][%s=]+(.-)%s*$')
+end
+
+-- True if a Host line in path, or in a file it Includes, names alias.
+-- Comparison is case-sensitive. Relative Includes resolve against ~/.ssh.
+local function alias_defined(path, alias, seen, depth)
+  seen = seen or {}
+  depth = depth or 0
+  if seen[path] or depth > 8 then
+    return false
+  end
+  seen[path] = true
+  local content = read_file(path)
+  if not content then
+    return false
+  end
+  for raw in (content .. '\n'):gmatch('([^\n]*)\n') do
+    local line = raw:gsub('\r$', '')
+    local hosts = host_line_args(line)
+    if hosts then
+      for _, tok in ipairs(words(hosts)) do
+        if tok == alias then
+          return true
+        end
+      end
+    end
+    local inc = include_line_args(line)
+    if inc then
+      for _, pat in ipairs(words(inc)) do
+        pat = expand_path(pat)
+        if not (pat:match('^/') or pat:match('^%a:[/\\]')) then
+          pat = ssh_dir() .. '/' .. pat
+        end
+        local ok, files = pcall(wezterm.glob, pat)
+        if ok and type(files) == 'table' then
+          for _, f in ipairs(files) do
+            if alias_defined((f:gsub('\\', '/')), alias, seen, depth + 1) then
+              return true
+            end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function valid_alias(a)
+  return a ~= '' and not a:find('[%s*?!,#"\'=]') and a:sub(1, 1) ~= '-'
+end
+
+local function cfg_value(v)
+  v = v:gsub('\\', '/')
+  if v:find('%s') then
+    return '"' .. v .. '"'
+  end
+  return v
+end
+
+-- Lines of a Host block built from parse_ssh() output. Only the host, user,
+-- port, -i and -J are kept.
+local function host_block(alias, info)
+  local lines = { 'Host ' .. alias, '  HostName ' .. info.host }
+  if info.user and info.user ~= '' then
+    table.insert(lines, '  User ' .. info.user)
+  end
+  if info.port and info.port:match('^%d+$') then
+    table.insert(lines, '  Port ' .. info.port)
+  end
+  if info.identity and info.identity ~= '' then
+    table.insert(lines, '  IdentityFile ' .. cfg_value(info.identity))
+  end
+  if info.jump and info.jump ~= '' then
+    table.insert(lines, '  ProxyJump ' .. info.jump)
+  end
+  return lines
+end
+
+-- Put block_lines into content before the first top-level "Host *" or
+-- "Match all" (ssh uses the first value it finds, so a Host * above would
+-- override the new block). Comment lines directly above that line stay with
+-- it. With no such line the block is appended. Line endings follow the
+-- file (CRLF if it has any, else LF) and a blank line separates blocks.
+-- Nothing else in content changes.
+local function insert_block(content, block_lines)
+  local eol = content:find('\r\n', 1, true) and '\r\n' or '\n'
+  local block = table.concat(block_lines, eol) .. eol
+
+  local lines, pos = {}, 1
+  while pos <= #content do
+    local nl = content:find('\n', pos, true)
+    local text = content:sub(pos, (nl or (#content + 1)) - 1):gsub('\r$', '')
+    table.insert(lines, { start = pos, text = text })
+    pos = (nl or #content) + 1
+  end
+
+  local target
+  for idx, l in ipairs(lines) do
+    local is_catch_all = false
+    local h = host_line_args(l.text)
+    if h then
+      local w = words(h)
+      is_catch_all = (#w == 1 and w[1] == '*')
+    else
+      local m = match_line_args(l.text)
+      if m then
+        local w = words(m)
+        is_catch_all = (#w == 1 and w[1]:lower() == 'all')
+      end
+    end
+    if is_catch_all then
+      target = idx
+      break
+    end
+  end
+
+  if target then
+    while target > 1 and lines[target - 1].text:match('^%s*#') do
+      target = target - 1
+    end
+    local off = lines[target].start
+    local prefix = ''
+    if target > 1 and lines[target - 1].text:match('%S') then
+      prefix = eol
+    end
+    return content:sub(1, off - 1) .. prefix .. block .. eol .. content:sub(off)
+  end
+
+  local out = content
+  if #out > 0 and out:sub(-1) ~= '\n' then
+    out = out .. eol
+  end
+  if #lines > 0 and lines[#lines].text:match('%S') then
+    out = out .. eol
+  end
+  return out .. block
+end
+
+-- Write content to a temp file next to path, then rename it into place. The
+-- directory is never created. Windows rename() fails when the target exists,
+-- so then the old file is moved aside first and put back if the swap fails.
+local function write_atomic(path, content)
+  local stamp = tostring(os.time())
+  local tmp = path .. '.tmp-' .. stamp
+  local f, err = io.open(tmp, 'wb')
+  if not f then
+    return false, 'cannot write ' .. tmp .. ' (' .. tostring(err) .. ')'
+  end
+  local ok, werr = f:write(content)
+  f:close()
+  if not ok then
+    os.remove(tmp)
+    return false, 'write failed (' .. tostring(werr) .. ')'
+  end
+  if os.rename(tmp, path) then
+    return true
+  end
+  local old = path .. '.old-' .. stamp
+  local moved, merr = os.rename(path, old)
+  if not moved then
+    os.remove(tmp)
+    return false, 'cannot replace ' .. path .. ' (' .. tostring(merr) .. ')'
+  end
+  local swapped, serr = os.rename(tmp, path)
+  if not swapped then
+    os.rename(old, path)
+    os.remove(tmp)
+    return false, 'cannot replace ' .. path .. ' (' .. tostring(serr) .. ')'
+  end
+  os.remove(old)
+  return true
+end
+
+-- Save a Host block for alias. Returns status, message with status one of
+-- 'saved', 'exists' (alias already defined) or 'error'.
+local function save_host(path, alias, info)
+  if not (info and info.host and info.host ~= '') then
+    return 'error', 'no hostname to save'
+  end
+  if not valid_alias(alias) then
+    return 'error', 'invalid alias "' .. alias .. '" (no spaces or *?!,#"\'=, no leading -)'
+  end
+  if alias_defined(path, alias) then
+    return 'exists', 'alias "' .. alias .. '" is already defined in ' .. path .. ' (or its Includes)'
+  end
+  local content = read_file(path) or ''
+  local ok, err = write_atomic(path, insert_block(content, host_block(alias, info)))
+  if not ok then
+    return 'error', err
+  end
+  return 'saved', 'saved "' .. alias .. '" to ' .. path
 end
 
 --- Add the menu to a WezTerm config.
@@ -426,13 +723,49 @@ function M.apply_to_config(config, opts)
     end
   end
 
-  -- Alt+Space w: type any destination (user@host, ssh://..., plus extra ssh
-  -- options) and open it in a new tab.
-  local function prompt_destination(window, pane)
+  local save_path = expand_path(o.save_file or '~/.ssh/config')
+
+  local function notify(win, msg)
+    wezterm.log_info('ssh-menu: ' .. msg)
+    pcall(function()
+      win:toast_notification('ssh-menu', msg, nil, 6000)
+    end)
+  end
+
+  -- Ask for the alias to save under. done(alias) gets the alias, or nil when
+  -- cancelled (connect anyway, don't save). initial_value is nightly-only, so
+  -- fall back to a plain prompt; the default is in the description and an
+  -- empty answer means the default either way.
+  local function prompt_alias(win, pane, default, dest, done)
+    local description = 'Save ' .. dest .. ' to ' .. save_path .. ' as Host (Enter = ' .. default
+      .. ', Esc = connect without saving): '
+    local callback = wezterm.action_callback(function(_, _, line)
+      if line == nil then
+        done(nil)
+        return
+      end
+      line = line:gsub('^%s+', ''):gsub('%s+$', '')
+      done(line == '' and default or line)
+    end)
+    local ok, action = pcall(act.PromptInputLine, {
+      description = description,
+      initial_value = default,
+      action = callback,
+    })
+    if not ok then
+      action = act.PromptInputLine { description = description, action = callback }
+    end
+    win:perform_action(action, pane)
+  end
+
+  -- Alt+Space w / W: type any destination (user@host, ssh://..., plus extra
+  -- ssh options) and open it in a new tab. With save, also ask for an alias
+  -- and add a Host block to save_file.
+  local function prompt_destination(window, pane, save)
     window:perform_action(
       act.PromptInputLine {
         description = 'ssh to [user@]host, ssh://[user@]host[:port], optional ssh options (Esc = cancel): ',
-        action = wezterm.action_callback(function(win, _, line)
+        action = wezterm.action_callback(function(win, p, line)
           if not line then
             return -- cancelled
           end
@@ -442,21 +775,37 @@ function M.apply_to_config(config, opts)
             table.remove(typed, 1)
           end
           typed = reorder_args(typed)
-          if #typed == 0 then
+          local info = parse_ssh(typed)
+          if not info then
             return
           end
-          local dest = destination_of(typed)
-          if not dest then
+          local function connect()
+            local argv = { ssh_exe }
+            for _, a in ipairs(o.ssh_args or {}) do
+              table.insert(argv, a)
+            end
+            for _, a in ipairs(typed) do
+              table.insert(argv, a)
+            end
+            spawn_ssh(win, argv, false, info.display)
+          end
+          if not save then
+            connect()
             return
           end
-          local argv = { ssh_exe }
-          for _, a in ipairs(o.ssh_args or {}) do
-            table.insert(argv, a)
-          end
-          for _, a in ipairs(typed) do
-            table.insert(argv, a)
-          end
-          spawn_ssh(win, argv, false, dest)
+          prompt_alias(win, p, info.host, info.display, function(alias)
+            connect()
+            if not alias then
+              return
+            end
+            local known_ok, known = pcall(wezterm.enumerate_ssh_hosts)
+            if known_ok and type(known) == 'table' and known[alias] then
+              notify(win, 'not saved: "' .. alias .. '" is already an ssh host')
+              return
+            end
+            local status, msg = save_host(save_path, alias, info)
+            notify(win, (status == 'saved' and '' or 'not saved: ') .. msg)
+          end)
         end),
       },
       pane
@@ -470,7 +819,9 @@ function M.apply_to_config(config, opts)
     { id = 'hosts_tab', text = 'Saved sessions (SSH hosts), new tab',
       run = function(w, p) show_ssh_hosts(w, p, false) end },
     { id = 'w', text = 'ssh to user@host... (new tab)',
-      run = function(w, p) prompt_destination(w, p) end },
+      run = function(w, p) prompt_destination(w, p, false) end },
+    { id = 'W', text = 'ssh to user@host... and save to ssh config (new tab)',
+      run = function(w, p) prompt_destination(w, p, true) end },
     { id = 'duplicate_window', text = 'Duplicate session, new window',
       run = function(w, p) duplicate_session(w, p, true) end },
     { id = 'duplicate_tab', text = 'Duplicate session, new tab',
@@ -519,5 +870,16 @@ function M.apply_to_config(config, opts)
     action = wezterm.action_callback(show_menu),
   })
 end
+
+-- Pure helpers, exposed for tests.
+M._internal = {
+  split_args = split_args,
+  reorder_args = reorder_args,
+  parse_ssh = parse_ssh,
+  host_block = host_block,
+  insert_block = insert_block,
+  alias_defined = alias_defined,
+  save_host = save_host,
+}
 
 return M
