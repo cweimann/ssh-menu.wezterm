@@ -3,6 +3,7 @@
 A PuTTY-style pop-up menu for [WezTerm](https://wezterm.org). Press **Alt+Space**, then one key:
 
 - pick a host from your `~/.ssh/config` (fuzzy search) and open it in a new window or tab
+- type any ssh destination (`w`), such as `user@host`, and open it in a new tab
 - **duplicate** the current session, including a running `ssh` session, in a new window or tab
 - jump to the command palette or the launcher
 
@@ -47,6 +48,7 @@ Press the leader (default **Alt+Space**), then:
 | --- | --- |
 | `v` | Pick an SSH host, open in a **new window** |
 | `V` | Pick an SSH host, open in a **new tab** |
+| `w` | Type an ssh destination (`user@host`...), open in a **new tab** |
 | `d` | Duplicate the current session in a new window |
 | `D` | Duplicate the current session in a new tab |
 | `p` | Command palette |
@@ -54,6 +56,20 @@ Press the leader (default **Alt+Space**), then:
 | `Esc` | Cancel |
 
 Letter case matters (`v` and `V` are different keys). You can also move with the arrow keys and press Enter.
+
+On Windows, Alt+Space also opens the window's system menu, whose accelerators are `r` (Restore), `m` (Move), `s` (Size), `n` (Minimize), `x` (Maximize) and `c` (Close). The default keys avoid those letters, so keep clear of them if you remap `keys`.
+
+### Typing a destination (`w`)
+
+`w` opens a prompt. Type a destination and press Enter to open it in a new tab with `ssh_exe` and `ssh_args` in front, the same way the host list does. Esc, or an empty answer, does nothing.
+
+- `user@host` or `host`
+- `ssh://[user@]host[:port]`, passed to ssh as typed (Windows OpenSSH 9.5 and 10.0 accept it)
+- extra ssh options, before or after the destination: `user@host -p 2222` or `-p 2222 user@host`. ssh only reads options before the destination, so options typed after it are moved in front of it. Moving stops at the first word that isn't an option, so `user@host ls -l` still runs `ls -l` remotely.
+- a leading `ssh` is ignored, so a pasted `ssh user@host -p 2222` works
+- double or single quotes group words; backslashes are kept, so Windows paths work
+
+The tab is titled `ssh <destination>` when `set_tab_title` is on, and duplicate (`d`/`D`) re-runs the same command line. Agent forwarding is not added; set `ForwardAgent` in `~/.ssh/config` if you want it.
 
 ### How duplicate works
 
@@ -76,7 +92,7 @@ All optional. Pass them as the second argument to `apply_to_config`.
 | `title` | `'Alt+Space'` | Menu title |
 | `description` | `'v/d = new window, V/D = new tab. ...'` | Menu description line. Update it if you change `keys` |
 | `host_filter` | `nil` | `function(name, host) -> boolean`; return `false` to hide a host |
-| `set_tab_title` | `true` | Title tabs `ssh <host>` for sessions opened from the host list |
+| `set_tab_title` | `true` | Title tabs `ssh <host>` for sessions opened from the host list or the `w` prompt |
 
 `keys` defaults:
 
@@ -87,11 +103,12 @@ keys = {
   duplicate_window = 'd',
   duplicate_tab = 'D',
   palette = 'p',
+  w = 'w',
   launcher = 'l',
 }
 ```
 
-`keys` is merged with the defaults, so you only need to list what you change.
+`keys` is merged with the defaults, so you only need to list what you change. `keys = { w = false }` removes the destination prompt.
 
 ## Notes
 

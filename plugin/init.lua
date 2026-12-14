@@ -26,6 +26,7 @@ local DEFAULTS = {
     duplicate_window = 'd', -- duplicate the current session in a new window
     duplicate_tab = 'D', -- duplicate the current session in a new tab
     palette = 'p', -- command palette
+    w = 'w', -- prompt for an arbitrary ssh destination, open in a new tab
     launcher = 'l', -- launcher (uses your launch_menu)
   },
 
@@ -167,6 +168,141 @@ local function recalled_ssh(pane_id)
   return nil
 end
 
+-- Split a typed ssh command line on whitespace. Double or single quotes group
+-- words (the quotes are removed). Backslashes are kept as-is so Windows paths
+-- such as -i C:\Users\cweim\.ssh\id_ed25519 survive.
+local function split_args(line)
+  local args, cur, quote, started = {}, {}, nil, false
+  for i = 1, #line do
+    local c = line:sub(i, i)
+    if quote then
+      if c == quote then
+        quote = nil
+      else
+        table.insert(cur, c)
+      end
+    elseif c == '"' or c == "'" then
+      quote = c
+      started = true
+    elseif c:match('%s') then
+      if started then
+        table.insert(args, table.concat(cur))
+        cur, started = {}, false
+      end
+    else
+      table.insert(cur, c)
+      started = true
+    end
+  end
+  if started then
+    table.insert(args, table.concat(cur))
+  end
+  return args
+end
+
+-- Options that take a separate argument (ssh(1)).
+local OPTS_WITH_ARG = {}
+for c in ('BbcDEeFIiJLlmOoPpQRSWw'):gmatch('.') do
+  OPTS_WITH_ARG[c] = true
+end
+
+-- Find the destination in typed ssh arguments and return its display name and
+-- index.
+-- Options (and their arguments) are skipped. ssh://[user@]host[:port] is
+-- reduced to [user@]host for the title. Returns nil if there is no destination.
+local function destination_of(args)
+  local i = 1
+  while i <= #args do
+    local a = args[i]
+    if a == '--' then
+      i = i + 1
+      break
+    elseif a:sub(1, 1) == '-' and #a > 1 then
+      -- Walk clustered flags, e.g. -4p or -p2222; a flag that takes an
+      -- argument consumes the rest of the token or the next token.
+      local j = 2
+      while j <= #a do
+        local c = a:sub(j, j)
+        if OPTS_WITH_ARG[c] then
+          if j == #a then
+            i = i + 1
+          end
+          break
+        end
+        j = j + 1
+      end
+    else
+      break
+    end
+    i = i + 1
+  end
+  local dest = args[i]
+  if not dest then
+    return nil
+  end
+  local idx = i
+  local uri = dest:match('^[sS][sS][hH]://(.+)$')
+  if uri then
+    uri = uri:gsub('[/?#].*$', '')
+    local user, hostport = uri:match('^([^@]*)@(.*)$')
+    hostport = hostport or uri
+    local host = hostport:match('^(%b[])') or hostport:match('^([^:]+)') or hostport
+    dest = (user and user ~= '' and (user .. '@') or '') .. host
+  end
+  return dest, idx
+end
+
+-- ssh takes its options before the destination; anything after the destination
+-- is a remote command. So options typed after the destination
+-- ("user@host -p 2222") are moved in front of it. Moving stops at the first
+-- word after the destination that is not an option, so
+-- "user@host ls -l" is left alone.
+local function reorder_args(args)
+  local _, idx = destination_of(args)
+  if not idx then
+    return args
+  end
+  local moved, rest, i = {}, {}, idx + 1
+  while i <= #args do
+    local a = args[i]
+    if a:sub(1, 1) ~= '-' or #a < 2 or a == '--' then
+      break
+    end
+    table.insert(moved, a)
+    local takes_next = false
+    for j = 2, #a do
+      local c = a:sub(j, j)
+      if OPTS_WITH_ARG[c] then
+        takes_next = (j == #a)
+        break
+      end
+    end
+    if takes_next and args[i + 1] then
+      table.insert(moved, args[i + 1])
+      i = i + 1
+    end
+    i = i + 1
+  end
+  if #moved == 0 then
+    return args
+  end
+  for k = i, #args do
+    table.insert(rest, args[k])
+  end
+  local out = {}
+  for k = 1, idx - 1 do
+    table.insert(out, args[k])
+  end
+  for _, a in ipairs(moved) do
+    table.insert(out, a)
+  end
+  table.insert(out, args[idx])
+  for _, a in ipairs(rest) do
+    table.insert(out, a)
+  end
+  return out
+end
+
 --- Add the menu to a WezTerm config.
 ---@param config table the config table (e.g. from wezterm.config_builder())
 ---@param opts? table see the README for options
@@ -176,18 +312,23 @@ function M.apply_to_config(config, opts)
 
   -- Open argv in a new window or tab and remember it so duplicate works
   -- later, even from a window that was itself opened by this menu.
-  local function spawn_ssh(window, argv, new_window)
+  local function spawn_ssh(window, argv, new_window, title_host)
+    -- Copy to a plain array so no extra fields reach spawn or the pane store.
+    local args = {}
+    for i, a in ipairs(argv) do
+      args[i] = a
+    end
     local tab, new_pane
     if new_window then
-      tab, new_pane = wezterm.mux.spawn_window { args = argv }
+      tab, new_pane = wezterm.mux.spawn_window { args = args }
     else
-      tab, new_pane = window:mux_window():spawn_tab { args = argv }
+      tab, new_pane = window:mux_window():spawn_tab { args = args }
     end
     if new_pane then
-      remember_ssh(new_pane:pane_id(), argv)
+      remember_ssh(new_pane:pane_id(), args)
     end
-    if o.set_tab_title and tab and argv[2] then
-      local host = argv[#argv]
+    if o.set_tab_title and tab and args[2] then
+      local host = title_host or args[#args]
       pcall(function()
         tab:set_title('ssh ' .. host)
       end)
@@ -285,12 +426,51 @@ function M.apply_to_config(config, opts)
     end
   end
 
+  -- Alt+Space w: type any destination (user@host, ssh://..., plus extra ssh
+  -- options) and open it in a new tab.
+  local function prompt_destination(window, pane)
+    window:perform_action(
+      act.PromptInputLine {
+        description = 'ssh to [user@]host, ssh://[user@]host[:port], optional ssh options (Esc = cancel): ',
+        action = wezterm.action_callback(function(win, _, line)
+          if not line then
+            return -- cancelled
+          end
+          local typed = split_args(line)
+          -- Tolerate a leading "ssh" so a pasted command line works.
+          if typed[1] and is_ssh_name(typed[1]) then
+            table.remove(typed, 1)
+          end
+          typed = reorder_args(typed)
+          if #typed == 0 then
+            return
+          end
+          local dest = destination_of(typed)
+          if not dest then
+            return
+          end
+          local argv = { ssh_exe }
+          for _, a in ipairs(o.ssh_args or {}) do
+            table.insert(argv, a)
+          end
+          for _, a in ipairs(typed) do
+            table.insert(argv, a)
+          end
+          spawn_ssh(win, argv, false, dest)
+        end),
+      },
+      pane
+    )
+  end
+
   -- Menu entries in display order. id = option name in o.keys.
   local entries = {
     { id = 'hosts_window', text = 'Saved sessions (SSH hosts), new window',
       run = function(w, p) show_ssh_hosts(w, p, true) end },
     { id = 'hosts_tab', text = 'Saved sessions (SSH hosts), new tab',
       run = function(w, p) show_ssh_hosts(w, p, false) end },
+    { id = 'w', text = 'ssh to user@host... (new tab)',
+      run = function(w, p) prompt_destination(w, p) end },
     { id = 'duplicate_window', text = 'Duplicate session, new window',
       run = function(w, p) duplicate_session(w, p, true) end },
     { id = 'duplicate_tab', text = 'Duplicate session, new tab',
